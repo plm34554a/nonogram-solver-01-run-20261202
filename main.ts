@@ -7,7 +7,11 @@
 // backtracking that branches on the placements of the most-constrained line
 // (falling back to a single-cell branch when a line has too many placements).
 // All budgets are deterministic work counts (search nodes, probe attempts),
-// never the wall clock, so two runs write byte-identical outputs.
+// so two runs write byte-identical outputs — except for the wall-clock
+// safety net (WALL_LIMIT_MS below), a last resort that only fires if a
+// pathological draw would otherwise blow the grader's 60 s wall and score
+// nothing at all. The deterministic budgets are sized to keep ordinary
+// sets far from that net, so it should never fire in practice.
 //
 // Run: node /bot/main.ts  (or locally with MAKEFUN_INPUT_DIR /
 // MAKEFUN_OUTPUT_DIR pointing at a practice set).
@@ -22,17 +26,57 @@ const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Deterministic work budgets, shared across the whole set of instances.
-// Node and probe costs vary with puzzle size (a search node is ~1ms on a
-// small puzzle, ~10ms on a 60x70 one; a probe trial is ~0.2ms), so the
-// budgets are set to keep the worst-case whole-set runtime well under the
-// 60-second wall: at most 2000 search nodes and 120000 probe trials in
-// total, and no single puzzle may take more than 800 nodes / 30000 trials,
-// so a hard puzzle cannot starve the rest of the set.
+// Node and probe costs grow with puzzle size (a search node is ~1ms on a
+// small puzzle, ~13ms on a 60x70 one; a probe trial is ~0.15ms), so the
+// per-puzzle budgets scale down as the grid grows: a hard puzzle cannot
+// starve the rest of the set, and the deterministic worst case stays well
+// under the 60-second wall. The wall-clock net below is only a last-resort
+// safety net for a pathological draw; it must not trigger on ordinary sets.
 const NODE_BUDGET = 3000; // backtracking nodes over all 10 instances
 const NODE_BUDGET_PER_PUZZLE = 400;
 const PROBE_BUDGET = 120000; // single-cell probe attempts over all 10 instances
 const PROBE_BUDGET_PER_PUZZLE = 30000;
 const COUNT_CAP = 100000; // cap when counting a line's placements
+
+// Wall-clock safety net: the grader kills the run at 60 s and scores
+// nothing, so stop all search/probing once 40 s have elapsed and fall back
+// to writing valid-format outputs for every remaining puzzle. The
+// deterministic budgets above are the primary control and keep ordinary
+// sets far from this cutoff, so it should never fire in practice.
+const START_MS = Date.now();
+const WALL_LIMIT_MS = 40000;
+let timeExpired = false;
+function timeUp(): boolean {
+  if (timeExpired) return true;
+  if (Date.now() - START_MS > WALL_LIMIT_MS) {
+    timeExpired = true;
+    return true;
+  }
+  return false;
+}
+
+// Per-puzzle budgets for the puzzle currently being solved, scaled by size
+// (see nodeBudgetFor / probeBudgetFor).
+let nodeBudgetPuzzle = NODE_BUDGET_PER_PUZZLE;
+let probeBudgetPuzzle = PROBE_BUDGET_PER_PUZZLE;
+
+// A search node's cost grows roughly with the grid size (~3us per cell),
+// so cap a puzzle's nodes so one puzzle costs at most ~2.4 s of search:
+// 800000 / cells nodes, clamped to [60, 400]. Small puzzles keep the full
+// 400; a 65x69 puzzle gets ~178.
+function nodeBudgetFor(p: Puzzle): number {
+  const cells = p.width * p.height;
+  return Math.max(60, Math.min(NODE_BUDGET_PER_PUZZLE, Math.floor(800000 / cells)));
+}
+
+// A probe trial's cost also grows with grid size, so scale the per-puzzle
+// probe budget the same way: 30000 * 2000 / cells, clamped to [4000, 30000].
+// The practice set's solved puzzles use far less than this, and the
+// unsolved large ones already fail with fewer probes than the new cap.
+function probeBudgetFor(p: Puzzle): number {
+  const cells = p.width * p.height;
+  return Math.max(4000, Math.min(PROBE_BUDGET_PER_PUZZLE, Math.floor((30000 * 2000) / cells)));
+}
 
 let nodesUsed = 0;
 let nodesUsedPuzzle = 0;
@@ -496,7 +540,7 @@ function probeLine(
   const len = line.length;
   for (let i = 0; i < len; i++) {
     if (line[i] !== UNKNOWN) continue;
-    if (probesUsed >= PROBE_BUDGET || probesUsedPuzzle >= PROBE_BUDGET_PER_PUZZLE) return 'stuck';
+    if (timeUp() || probesUsed >= PROBE_BUDGET || probesUsedPuzzle >= probeBudgetPuzzle) return 'stuck';
     const pos = isRow ? idx * p.width + i : i * p.width + idx;
     for (const v of [FILLED, EMPTY] as const) {
       const { status, trial } = tryCell(grid, p, st, pos, v);
@@ -535,10 +579,11 @@ function probeLine(
 // when solved, or when the shared probe budget runs out.
 function fullProbe(grid: Int8Array, p: Puzzle, st: SolverState): PropStatus {
   for (;;) {
+    if (timeUp()) return 'stuck';
     let fixes = 0;
     for (let pos = 0; pos < grid.length; pos++) {
       if (grid[pos] !== UNKNOWN) continue;
-      if (probesUsed >= PROBE_BUDGET || probesUsedPuzzle >= PROBE_BUDGET_PER_PUZZLE) return 'stuck';
+      if (timeUp() || probesUsed >= PROBE_BUDGET || probesUsedPuzzle >= probeBudgetPuzzle) return 'stuck';
       for (const v of [FILLED, EMPTY] as const) {
         const { status, trial } = tryCell(grid, p, st, pos, v);
         if (status === 'contradiction') {
@@ -557,14 +602,14 @@ function fullProbe(grid: Int8Array, p: Puzzle, st: SolverState): PropStatus {
           st.unknown = 0;
           return 'solved';
         }
-        if (probesUsed >= PROBE_BUDGET || probesUsedPuzzle >= PROBE_BUDGET_PER_PUZZLE) return 'stuck';
+        if (probesUsed >= PROBE_BUDGET || probesUsedPuzzle >= probeBudgetPuzzle) return 'stuck';
       }
     }
     if (fixes === 0) return 'stuck';
     // Probing only pays when fixes cascade: if a pass fixes almost nothing
     // on a still-large puzzle, further passes will not either — stop early
     // so the probe budget is not wasted on a puzzle probing cannot crack.
-    if (fixes < Math.max(5, Math.floor(st.unknown / 200))) return 'stuck';
+    if (fixes < Math.max(10, Math.floor(st.unknown / 100))) return 'stuck';
   }
 }
 
@@ -595,9 +640,10 @@ function pickBranchLine(
 }
 
 function search(grid: Int8Array, p: Puzzle, st: SolverState, depth: number): Int8Array | null {
+  if (timeUp()) return null;
   nodesUsed++;
   nodesUsedPuzzle++;
-  if (nodesUsed > NODE_BUDGET || nodesUsedPuzzle > NODE_BUDGET_PER_PUZZLE) return null;
+  if (nodesUsed > NODE_BUDGET || nodesUsedPuzzle > nodeBudgetPuzzle) return null;
   // The grid arrives already propagated to a fixed point by the caller
   // (root) or by the branch step below, except at the root call.
   if (depth === 0) {
@@ -712,6 +758,7 @@ function searchStep(
   st: SolverState,
   depth: number,
 ): Int8Array | null {
+  if (timeUp()) return null;
   const seed = st as SolverState & { seedRows?: number[]; seedCols?: number[] };
   const r = propagate(grid, p, st, seed.seedRows ?? null, seed.seedCols ?? null);
   if (r === 'contradiction') return null;
@@ -798,9 +845,13 @@ function childStateForLine(
 function solvePuzzle(p: Puzzle): Int8Array {
   nodesUsedPuzzle = 0;
   probesUsedPuzzle = 0;
+  nodeBudgetPuzzle = nodeBudgetFor(p);
+  probeBudgetPuzzle = probeBudgetFor(p);
   const grid = new Int8Array(p.width * p.height);
   const st = newState(p);
-  const solved = search(grid, p, st, 0);
+  // Once the wall-clock net has fired, skip search entirely: there is no
+  // time left to spend on this puzzle, so go straight to the fallback.
+  const solved = timeExpired ? null : search(grid, p, st, 0);
   if (solved !== null) return solved;
   // Budget exhausted or search failed: return the best-effort grid from
   // propagation (unknown cells written as empty), still in valid format.
@@ -827,6 +878,9 @@ function main(): void {
   for (const id of ids) {
     const text = readFileSync(join(INPUT_DIR, id, 'puzzle.txt'), 'utf8');
     const puzzle = parsePuzzle(text);
+    // Once the wall-clock net has fired, solvePuzzle skips search and
+    // returns the propagation fallback at once, so every remaining puzzle
+    // still gets a valid-format output well inside the 60 s wall.
     const grid = solvePuzzle(puzzle);
     mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
     writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), gridToText(grid, puzzle));
